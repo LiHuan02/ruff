@@ -15,6 +15,7 @@ use ruff_linter::codes::Rule;
 use ruff_linter::linter::{FixTable, FixerResult, LinterResult, ParseSource, lint_fix, lint_only};
 use ruff_linter::package::PackageRoot;
 use ruff_linter::packaging::detect_package_root;
+use ruff_linter::preview::is_script_metadata_enabled;
 use ruff_linter::settings::types::UnsafeFixes;
 use ruff_linter::settings::{LinterSettings, flags};
 use ruff_linter::source_kind::{SourceError, SourceKind, SourceKindDiff};
@@ -29,7 +30,7 @@ use ruff_workspace::script::{Script, ScriptSettings, script};
 use rustc_hash::FxHashMap;
 
 use crate::args::ConfigArguments;
-use crate::cache::{Cache, FileCache, FileCacheKey};
+use crate::cache::{Cache, FileCache, FileCacheKey, is_cacheable};
 
 /// A collection of [`Diagnostic`]s and additional information needed to render them.
 ///
@@ -244,14 +245,17 @@ pub(crate) fn lint_path(
     unsafe_fixes: UnsafeFixes,
 ) -> Result<Diagnostics> {
     let settings = &project.settings.linter;
+    let source_type = settings.extension.get_source_type(path);
+    let script_metadata_enabled = is_script_metadata_enabled(project.settings.preview, source_type);
     // Check the cache.
-    let caching = match cache {
+    let mut caching = match cache {
         Some(cache) if noqa.is_enabled() => {
             let relative_path = cache
                 .relative_path(path)
                 .expect("wrong package cache for file");
 
-            let cache_key = FileCacheKey::from_path(path).context("Failed to create cache key")?;
+            let cache_key = FileCacheKey::from_path(path, script_metadata_enabled)
+                .context("Failed to create cache key")?;
             let cached_diagnostics = cache
                 .get(relative_path, &cache_key)
                 .is_some_and(FileCache::linted);
@@ -268,7 +272,7 @@ pub(crate) fn lint_path(
 
     debug!("Checking: {}", path.display());
 
-    let source_type = match settings.extension.get_source_type(path) {
+    let source_type = match source_type {
         SourceType::Toml(source_type @ (TomlSourceType::Pyproject | TomlSourceType::Ruff)) => {
             let (diagnostics, fixed) = if settings
                 .rules
@@ -356,6 +360,7 @@ pub(crate) fn lint_path(
             ));
         }
     };
+    caching = caching.filter(|_| script.as_ref().is_none_or(is_cacheable));
     let package = script.as_ref().map_or(package, |script| {
         script_package_root(project, path, package, script, package_roots)
     });

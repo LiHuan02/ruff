@@ -15,6 +15,7 @@ use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, Span,
 };
 use ruff_linter::message::{RenderContext, create_panic_diagnostic, render_diagnostics};
+use ruff_linter::preview::is_script_metadata_enabled;
 use ruff_linter::settings::types::OutputFormat;
 use ruff_markdown::{MarkdownResult, format_code_blocks};
 use ruff_notebook::NotebookIndex;
@@ -43,7 +44,7 @@ use ruff_workspace::script::{ScriptSettingsError, script};
 use ruff_workspace::{FormatterSettings, Settings};
 
 use crate::args::{ConfigArguments, FormatArguments, FormatRange};
-use crate::cache::{Cache, FileCacheKey, PackageCacheMap, PackageCaches};
+use crate::cache::{Cache, FileCacheKey, PackageCacheMap, PackageCaches, is_cacheable};
 use crate::{ExitStatus, resolve_default_files};
 
 #[derive(Debug, Copy, Clone, is_macro::Is)]
@@ -259,14 +260,15 @@ pub(crate) fn format_path(
     source_type: SourceType,
     mode: FormatMode,
     range: Option<FormatRange>,
-    cache: Option<&Cache>,
+    mut cache: Option<&Cache>,
 ) -> Result<FormatResult, FormatCommandError> {
+    let script_metadata_enabled = is_script_metadata_enabled(project.settings.preview, source_type);
     if let Some(cache) = cache {
         let relative_path = cache
             .relative_path(path)
             .expect("wrong package cache for file");
 
-        if let Ok(cache_key) = FileCacheKey::from_path(path) {
+        if let Ok(cache_key) = FileCacheKey::from_path(path, script_metadata_enabled) {
             if cache.is_formatted(relative_path, &cache_key) {
                 return Ok(FormatResult::Unchanged);
             }
@@ -292,6 +294,7 @@ pub(crate) fn format_path(
         unformatted.source_code(),
     )
     .map_err(|error| FormatCommandError::Configuration(path.to_owned(), error))?;
+    cache = cache.filter(|_| script.as_ref().is_none_or(is_cacheable));
     if let Some(script) = &script {
         warn_incompatible_formatter_settings(std::iter::once(script.settings(&project.settings)));
     }
@@ -315,7 +318,7 @@ pub(crate) fn format_path(
                     .map_err(|err| FormatCommandError::Write(Some(path.to_path_buf()), err))?;
 
                 if let Some(cache) = cache {
-                    if let Ok(cache_key) = FileCacheKey::from_path(path) {
+                    if let Ok(cache_key) = FileCacheKey::from_path(path, script_metadata_enabled) {
                         let relative_path = cache
                             .relative_path(path)
                             .expect("wrong package cache for file");
@@ -332,7 +335,7 @@ pub(crate) fn format_path(
         },
         FormattedSource::Unchanged => {
             if let Some(cache) = cache {
-                if let Ok(cache_key) = FileCacheKey::from_path(path) {
+                if let Ok(cache_key) = FileCacheKey::from_path(path, script_metadata_enabled) {
                     let relative_path = cache
                         .relative_path(path)
                         .expect("wrong package cache for file");
