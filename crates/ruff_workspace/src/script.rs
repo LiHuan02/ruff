@@ -36,6 +36,8 @@ pub enum ScriptConfiguration {
     Enabled,
     /// Validate script metadata without applying its configuration or Python requirement.
     Disabled,
+    /// Apply only the script's Python requirement, as with editor-only configuration.
+    RequiresPythonOnly,
 }
 
 /// A Python file with a PEP 723 script metadata header.
@@ -88,13 +90,13 @@ pub fn script(
         return Ok(None);
     }
 
-    let Some(metadata) = script_metadata(path, source)? else {
+    let Some(metadata) = script_metadata(path, source, script_configuration)? else {
         return Ok(None);
     };
 
     let requires_python = metadata.requires_python.as_ref();
     let options = metadata.tool.and_then(|tool| tool.ruff);
-    let declared = requires_python.is_some() || options.is_some();
+    let declared = requires_python.is_some() || options.is_some() || metadata.ignored_ruff;
 
     let config_error = |err| ScriptSettingsError::configuration(path, &err);
     let resolve = |configuration, root: &Path| {
@@ -142,12 +144,15 @@ struct ScriptMetadata {
     #[serde(rename = "requires-python")]
     requires_python: Option<VersionSpecifiers>,
     tool: Option<Box<Tools>>,
+    #[serde(skip)]
+    ignored_ruff: bool,
 }
 
 /// Read the declarations that affect Ruff, returning `None` if there is no script tag.
 fn script_metadata(
     path: Option<&Path>,
     source: &str,
+    script_configuration: ScriptConfiguration,
 ) -> Result<Option<ScriptMetadata>, ScriptSettingsError> {
     let Some(tag) = ScriptTag::parse(source) else {
         return Ok(None);
@@ -159,9 +164,16 @@ fn script_metadata(
         ScriptSettingsError::new(span, err.message())
     };
 
-    let root = toml::de::DeTable::parse(tag.metadata()).map_err(toml_error)?;
-    check_required_version(root.get_ref(), &["tool", "ruff"])
-        .map_err(|err| ScriptSettingsError::configuration(path, &err))?;
+    let mut root = toml::de::DeTable::parse(tag.metadata()).map_err(toml_error)?;
+    let ignored_ruff = if script_configuration == ScriptConfiguration::RequiresPythonOnly {
+        root.get_mut().remove("tool").is_some_and(|tool| {
+            matches!(tool.get_ref(), toml::de::DeValue::Table(table) if table.contains_key("ruff"))
+        })
+    } else {
+        check_required_version(root.get_ref(), &["tool", "ruff"])
+            .map_err(|err| ScriptSettingsError::configuration(path, &err))?;
+        false
+    };
 
     let source = path.map_or(ValueSource::Cli, |path| {
         ValueSource::File(Arc::new(SystemPathBuf::from_path_buf_lossy(
@@ -170,9 +182,10 @@ fn script_metadata(
     });
     let _guard = ValueSourceGuard::with_source_map(source, tag.source_map().clone());
 
-    ScriptMetadata::deserialize(toml::de::Deserializer::from(root))
-        .map(Some)
-        .map_err(toml_error)
+    let mut metadata =
+        ScriptMetadata::deserialize(toml::de::Deserializer::from(root)).map_err(toml_error)?;
+    metadata.ignored_ruff = ignored_ruff;
+    Ok(Some(metadata))
 }
 
 fn inline_configuration(
