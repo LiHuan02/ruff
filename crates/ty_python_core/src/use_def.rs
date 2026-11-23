@@ -2160,7 +2160,7 @@ impl PendingReachability {
                     reachability_constraints,
                 );
                 current.merge(
-                    PlaceState::undefined(branch_reachability),
+                    &PlaceState::undefined(branch_reachability),
                     narrowing_constraints,
                     reachability_constraints,
                 );
@@ -2241,13 +2241,12 @@ impl PendingReachability {
                 continue;
             }
 
-            self.materialize(
+            let branch_state = self.materialize_ref(
                 &mut branch_state,
                 branch,
                 narrowing_constraints,
                 reachability_constraints,
             );
-            let branch_state = Rc::unwrap_or_clone(branch_state.state);
             let current = self.materialize(
                 current,
                 self.current,
@@ -2256,7 +2255,7 @@ impl PendingReachability {
             );
             if let Some(inputs) = inputs {
                 let merged = current.merge_singleton(
-                    &branch_state,
+                    branch_state,
                     narrowing_constraints,
                     reachability_constraints,
                 );
@@ -2801,7 +2800,7 @@ impl<'db> UseDefMapBuilder<'db> {
         );
 
         symbol_state.merge(
-            post_definition_state,
+            &post_definition_state,
             &mut self.narrowing_constraints,
             &mut self.reachability_constraints,
         );
@@ -2832,7 +2831,7 @@ impl<'db> UseDefMapBuilder<'db> {
             );
 
             member_state.merge(
-                post_definition_state,
+                &post_definition_state,
                 &mut self.narrowing_constraints,
                 &mut self.reachability_constraints,
             );
@@ -3228,8 +3227,7 @@ impl<'db> UseDefMapBuilder<'db> {
                 &mut self.narrowing_constraints,
                 &mut self.reachability_constraints,
             )
-            .bindings()
-            .clone();
+            .bindings();
         match self.enclosing_snapshots.get_mut(snapshot_id) {
             Some(EnclosingSnapshot::Bindings(bindings)) => {
                 bindings.merge(
