@@ -74,9 +74,14 @@ impl ScriptTag {
         None
     }
 
+    /// Parse a script block whose opening marker begins at the given byte offset.
     /// Returns the offset at which to resume searching if the block is invalid. An opening
     /// marker inside an unclosed comment block would scan the same suffix and fail too.
-    fn parse_at(contents: &str, index: usize) -> Result<Self, usize> {
+    pub fn parse_at(contents: &str, index: usize) -> Result<Self, usize> {
+        if index >= contents.len() || !contents.is_char_boundary(index) {
+            return Err(contents.len());
+        }
+
         let mut end = index + 1;
         // The opening pragma must be the first line, or immediately preceded by a newline.
         if !(index == 0 || matches!(contents.as_bytes()[index - 1], b'\r' | b'\n')) {

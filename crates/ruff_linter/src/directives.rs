@@ -12,7 +12,7 @@ use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
 use crate::Locator;
-use crate::comments::shebang::leading_shebang_range;
+use crate::comments::leading_header_range;
 use crate::noqa::NoqaMapping;
 use crate::registry::LintSource;
 use crate::settings::LinterSettings;
@@ -125,7 +125,7 @@ fn extract_noqa_line_for(tokens: &Tokens, locator: &Locator, indexer: &Indexer) 
         }
     }
 
-    let shebang_mapping = leading_shebang_range(locator.contents(), tokens);
+    let header_mapping = leading_header_range(locator.contents(), tokens);
 
     // The capacity allocated here might be more than we need if there are
     // nested interpolated strings.
@@ -176,10 +176,7 @@ fn extract_noqa_line_for(tokens: &Tokens, locator: &Locator, indexer: &Indexer) 
 
     // Merge the mappings in sorted order
     let mut mappings = NoqaMapping::with_capacity(
-        continuation_mappings.len()
-            + string_mappings.len()
-            + interpolated_string_mappings.len()
-            + usize::from(shebang_mapping.is_some()),
+        continuation_mappings.len() + string_mappings.len() + interpolated_string_mappings.len(),
     );
 
     let all_mappings = SortedMergeIter {
@@ -191,9 +188,7 @@ fn extract_noqa_line_for(tokens: &Tokens, locator: &Locator, indexer: &Indexer) 
         right: continuation_mappings.into_iter().peekable(),
     };
 
-    if let Some(mapping) = shebang_mapping {
-        mappings.push_mapping(mapping);
-    }
+    mappings.leading_header = header_mapping;
     for mapping in all_mappings {
         mappings.push_mapping(mapping);
     }

@@ -882,6 +882,7 @@ fn build_suppression_edits_by_diagnostic(
                 let suppression_edit = generate_suppression_edit(
                     comment.directive,
                     comment.line,
+                    comment.insertion_offset,
                     FxHashSet::from_iter([comment.identifier]),
                     locator,
                     line_ending,
@@ -916,9 +917,11 @@ fn build_suppression_edits_by_line<'a>(
             continue;
         };
         let directive = first_match.directive;
+        let insertion_offset = first_match.insertion_offset;
         let suppression_edit = generate_suppression_edit(
             directive,
             offset,
+            insertion_offset,
             matches
                 .into_iter()
                 .map(|comment| comment.identifier)
@@ -935,6 +938,7 @@ fn build_suppression_edits_by_line<'a>(
 
 struct SuppressionComment<'a> {
     line: TextSize,
+    insertion_offset: Option<TextSize>,
     identifier: &'a str,
     directive: Option<ExistingDirective<'a>>,
 }
@@ -1009,9 +1013,8 @@ fn find_suppression_comments<'a>(
             }
         }
 
-        let noqa_offset = message
-            .range()
-            .map_or_default(|range| noqa_line_for.resolve(range.start()));
+        let diagnostic_offset = message.range().map_or_default(|range| range.start());
+        let noqa_offset = noqa_line_for.resolve(diagnostic_offset);
 
         // Or ignored by a `noqa` directive on the diagnostic's line itself?
         let existing_noqa =
@@ -1059,8 +1062,16 @@ fn find_suppression_comments<'a>(
             }
         };
 
+        let header = noqa_line_for
+            .leading_header
+            .filter(|header| directive.is_none() && header.contains(diagnostic_offset));
+        let line = header.map_or_else(
+            || locator.line_start(directive.map_or(noqa_offset, |directive| directive.start())),
+            |header| header.start(),
+        );
         comments_by_line.push(Some(SuppressionComment {
-            line: locator.line_start(directive.map_or(noqa_offset, |directive| directive.start())),
+            line,
+            insertion_offset: header.map(|header| header.end()),
             identifier,
             directive,
         }));
@@ -1076,6 +1087,7 @@ struct SuppressionEdit<'a> {
     line_ending: LineEnding,
     reason: Option<&'a str>,
     blank_line: bool,
+    prefix_line_ending: bool,
     suppression_kind: SuppressionKind,
 }
 
@@ -1088,6 +1100,9 @@ impl SuppressionEdit<'_> {
     }
 
     fn write(&self, writer: &mut impl std::fmt::Write) {
+        if self.prefix_line_ending {
+            write!(writer, "{}", self.line_ending.as_str()).unwrap();
+        }
         if !self.blank_line {
             write!(writer, "  ").unwrap();
         }
@@ -1122,12 +1137,26 @@ impl Ranged for SuppressionEdit<'_> {
 fn generate_suppression_edit<'a>(
     directive: Option<ExistingDirective<'a>>,
     offset: TextSize,
+    insertion_offset: Option<TextSize>,
     noqa_codes: FxHashSet<&'a str>,
     locator: &Locator<'a>,
     line_ending: LineEnding,
     reason: Option<&'a str>,
     suppression_kind: SuppressionKind,
 ) -> SuppressionEdit<'a> {
+    if let Some(offset) = insertion_offset {
+        return SuppressionEdit {
+            edit_range: TextRange::empty(offset),
+            noqa_codes,
+            existing_codes: Vec::new(),
+            line_ending,
+            reason,
+            blank_line: true,
+            prefix_line_ending: offset > TextSize::ZERO
+                && !locator.contents()[..usize::from(offset)].ends_with(['\n', '\r']),
+            suppression_kind,
+        };
+    }
     let line_range = locator.full_line_range(offset);
 
     let edit_range;
@@ -1161,6 +1190,7 @@ fn generate_suppression_edit<'a>(
         line_ending,
         reason,
         blank_line,
+        prefix_line_ending: false,
         suppression_kind,
     }
 }
@@ -1312,17 +1342,24 @@ impl<'a> NoqaDirectives<'a> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NoqaMapping {
     ranges: Vec<TextRange>,
+    pub(crate) leading_header: Option<TextRange>,
 }
 
 impl NoqaMapping {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             ranges: Vec::with_capacity(capacity),
+            leading_header: None,
         }
     }
 
     /// Returns the re-mapped position or `position` if no mapping exists.
     pub(crate) fn resolve(&self, offset: TextSize) -> TextSize {
+        if let Some(header) = self.leading_header
+            && header.contains(offset)
+        {
+            return header.end();
+        }
         let index = self.ranges.binary_search_by(|range| {
             if range.end() < offset {
                 std::cmp::Ordering::Less
@@ -3080,6 +3117,143 @@ mod tests {
         )
         ");
         assert_lexed_ranges_match_slices(exemption, source);
+    }
+
+    #[test]
+    fn add_noqa_after_script_metadata() -> Result<()> {
+        assert_snapshot!(add_suppressions_in(
+            r#"
+                # /// script
+                # requires-python = "==3.8.*"
+                # ///
+            "#,
+            SuppressionKind::Noqa,
+            &LinterSettings::for_rule(Rule::UndocumentedPublicModule),
+        )?, @r#"
+        Added 1 suppression
+
+        ## Fixed source
+
+        ```py
+        # /// script
+        # requires-python = "==3.8.*"
+        # ///
+        # noqa: D100
+
+        ```
+        "#);
+        Ok(())
+    }
+
+    #[test]
+    fn add_ignore_after_script_metadata() -> Result<()> {
+        assert_snapshot!(add_suppressions_in(
+            r#"
+                # /// script
+                # requires-python = "==3.8.*"
+                # ///
+                print(42)
+            "#,
+            SuppressionKind::Ignore,
+            &LinterSettings::for_rule(Rule::UndocumentedPublicModule).with_preview_mode(),
+        )?, @r#"
+        Added 1 suppression
+
+        ## Fixed source
+
+        ```py
+        # /// script
+        # requires-python = "==3.8.*"
+        # ///
+        # ruff: ignore[undocumented-public-module]
+        print(42)
+        ```
+        "#);
+        Ok(())
+    }
+
+    #[test]
+    fn add_noqa_after_shebang_and_script_metadata() -> Result<()> {
+        assert_snapshot!(add_suppressions_in(
+            r#"
+                #!/usr/bin/env python3
+                # /// script
+                # requires-python = "==3.8.*"
+                # ///
+                print(42)
+            "#,
+            SuppressionKind::Noqa,
+            &LinterSettings::for_rule(Rule::UndocumentedPublicModule),
+        )?, @r#"
+        Added 1 suppression
+
+        ## Fixed source
+
+        ```py
+        #!/usr/bin/env python3
+        # /// script
+        # requires-python = "==3.8.*"
+        # ///
+        # noqa: D100
+        print(42)
+        ```
+        "#);
+        Ok(())
+    }
+
+    #[test]
+    fn add_ignore_after_shebang_and_script_metadata() -> Result<()> {
+        assert_snapshot!(add_suppressions_in(
+            r#"
+                #!/usr/bin/env python3
+                # /// script
+                # requires-python = "==3.8.*"
+                # ///
+                print(42)
+            "#,
+            SuppressionKind::Ignore,
+            &LinterSettings::for_rule(Rule::UndocumentedPublicModule).with_preview_mode(),
+        )?, @r#"
+        Added 1 suppression
+
+        ## Fixed source
+
+        ```py
+        #!/usr/bin/env python3
+        # /// script
+        # requires-python = "==3.8.*"
+        # ///
+        # ruff: ignore[undocumented-public-module]
+        print(42)
+        ```
+        "#);
+        Ok(())
+    }
+
+    #[test]
+    fn suppressions_for_header_and_following_statement() -> Result<()> {
+        assert_snapshot!(add_suppressions_in(
+            r#"
+                # /// script
+                # ///
+                import os
+            "#,
+            SuppressionKind::Noqa,
+            &LinterSettings::for_rules([Rule::UndocumentedPublicModule, Rule::UnusedImport]),
+        )?, @"
+        Added 2 suppressions
+
+        ## Fixed source
+
+        ```py
+        # /// script
+        # ///
+        # noqa: D100
+        import os  # noqa: F401
+
+        ```
+        ");
+        Ok(())
     }
 
     #[test]

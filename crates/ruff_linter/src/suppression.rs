@@ -7,7 +7,7 @@ use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_index::Indexer;
 use ruff_source_file::LineRanges;
 use rustc_hash::FxHashSet;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::{error::Error, fmt::Formatter};
 use thiserror::Error;
 
@@ -17,7 +17,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::checkers::ast::{DiagnosticGuard, LintContext};
 use crate::codes::Rule;
-use crate::comments::shebang::leading_shebang_range;
+use crate::comments::leading_header_range;
 use crate::fix::edits::delete_comment;
 use crate::preview::{is_human_readable_names_enabled, is_redirected_suppression_code_enabled};
 use crate::rule_redirects::{get_redirect, get_redirect_target};
@@ -738,6 +738,7 @@ struct SuppressionsBuilder<'a> {
     invalid: Vec<InvalidSuppression>,
 
     pending: Vec<PendingSuppressionComment<'a>>,
+    leading_header: OnceCell<Option<TextRange>>,
 }
 
 impl<'a> SuppressionsBuilder<'a> {
@@ -748,6 +749,7 @@ impl<'a> SuppressionsBuilder<'a> {
             valid: Vec::new(),
             invalid: Vec::new(),
             pending: Vec::new(),
+            leading_header: OnceCell::new(),
         }
     }
 
@@ -903,11 +905,13 @@ impl<'a> SuppressionsBuilder<'a> {
                         let mut range =
                             Self::standalone_comment_range(suppression.range, before, after);
 
-                        // Allow an ignore to suppress diagnostics on a leading shebang.
-                        if let Some(shebang) = leading_shebang_range(self.source, tokens)
-                            && shebang.end() == self.source.line_start(suppression.range.start())
+                        // An ignore after the header can suppress diagnostics anchored there.
+                        if let Some(header) = *self
+                            .leading_header
+                            .get_or_init(|| leading_header_range(self.source, tokens))
+                            && header.end() == self.source.line_start(suppression.range.start())
                         {
-                            range = shebang.cover(range);
+                            range = header.cover(range);
                         }
 
                         range
