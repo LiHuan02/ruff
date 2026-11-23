@@ -12,8 +12,10 @@ use ruff_linter::source_kind::SourceKind;
 use ruff_linter::warn_user_once;
 use ruff_python_ast::{PySourceType, SourceType};
 use ruff_workspace::resolver::{ResolvedFile, RootProject, match_exclusion, project_files_in_path};
+use ruff_workspace::script::script;
 
 use crate::args::ConfigArguments;
+use crate::diagnostics::script_package_root;
 
 /// Add suppression directives to a collection of files.
 pub(crate) fn add_noqa(
@@ -67,7 +69,8 @@ pub(crate) fn add_noqa(
                 .parent()
                 .and_then(|parent| package_roots.get(parent))
                 .and_then(|package| *package);
-            let settings = resolver.resolve(path);
+            let project = resolver.resolve_with_path(path);
+            let settings = &project.settings;
             if (settings.file_resolver.force_exclude || !resolved_file.is_root())
                 && match_exclusion(
                     resolved_file.path(),
@@ -85,12 +88,28 @@ pub(crate) fn add_noqa(
                     return Ok(0);
                 }
             };
+            let script = script(
+                project,
+                config_arguments,
+                config_arguments.script_configuration(),
+                Some(path),
+                source_type,
+                source_kind.source_code(),
+            )
+            .map_err(|error| error.into_anyhow())?;
+            let package = script.as_ref().map_or(package, |script| {
+                script_package_root(project, path, package, script, &package_roots)
+            });
+            let linter = match &script {
+                Some(script) => &script.settings(settings).linter,
+                None => &settings.linter,
+            };
             match add_suppressions_to_path(
                 path,
                 package,
                 &source_kind,
                 source_type.expect_python(),
-                &settings.linter,
+                linter,
                 reason,
                 suppression_kind,
             ) {

@@ -182,7 +182,7 @@ impl AddAssign for FixMap {
 }
 
 /// Resolve a script's package root when its namespace settings differ from the project.
-fn script_package_root<'a>(
+pub(crate) fn script_package_root<'a>(
     project: &Project,
     path: &'a Path,
     package: Option<PackageRoot<'a>>,
